@@ -835,8 +835,9 @@ uint32_t furi_hal_subghz_set_frequency(uint32_t value) {
 void furi_hal_subghz_set_path(FuriHalSubGhzPath path) {
     if(subghz_u219_cap) {
         /* M5Stack U219 Cap RF switch: RF_SW0=GPIO13, RF_SW1=CC1101 GDO2 (IOCFG2)
-         * SW0=0, GDO2=0 (0x2F) -> 315 MHz
-         * SW0=0, GDO2=1 (0x6F) -> 433 MHz
+         * Bruce-verified truth table:
+         * SW0=0, GDO2=1 (0x6F) -> 315 MHz
+         * SW0=1, GDO2=0 (0x2F) -> 433 MHz
          * SW0=1, GDO2=1 (0x6F) -> 868/915 MHz */
         static const GpioPin u219_sw0 = {.port = NULL, .pin = 13};
         bool sw0_level = false;
@@ -844,15 +845,15 @@ void furi_hal_subghz_set_path(FuriHalSubGhzPath path) {
         switch(path) {
         case FuriHalSubGhzPath315:
             sw0_level = false;
-            iocfg2 = CC1101IocfgHW;
+            iocfg2 = CC1101IocfgHW | CC1101_IOCFG_INV; // 0x6F: GDO2 forced HIGH (inverted) -- Bruce verified
             break;
         case FuriHalSubGhzPath433:
-            sw0_level = false;
-            iocfg2 = CC1101IocfgHW | CC1101_IOCFG_INV;
+            sw0_level = true;
+            iocfg2 = CC1101IocfgHW;                     // 0x2F: GDO2 forced LOW -- Bruce verified
             break;
         case FuriHalSubGhzPath868:
             sw0_level = true;
-            iocfg2 = CC1101IocfgHW | CC1101_IOCFG_INV;
+            iocfg2 = CC1101IocfgHW | CC1101_IOCFG_INV;  // 0x6F: already correct, unchanged
             break;
         default:
             sw0_level = false;
@@ -976,6 +977,14 @@ bool furi_hal_subghz_start_async_tx(FuriHalSubGhzAsyncTxCallback callback, void*
         furi_hal_subghz.state = FuriHalSubGhzStateIdle;
         return false;
     }
+
+    /* Async TX: GDO0 must be Serial Data In (0x0E), otherwise CC1101 never reads
+     * the RMT baseband waveform off GPIO15 and the RF port stays silent.
+     * reset() left IOCFG0 in high-impedance; restore it here. 0x0E == CC1101
+     * Serial Data I/O; swap for the named macro if your cc1101_defs.h provides one. */
+    furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
+    cc1101_write_reg(&furi_hal_spi_bus_handle_subghz, CC1101_IOCFG0, 0x0E /* Serial Data In */);
+    furi_hal_spi_release(&furi_hal_spi_bus_handle_subghz);
 
     if(!furi_hal_subghz_tx()) {
         async_tx->callback = NULL;
