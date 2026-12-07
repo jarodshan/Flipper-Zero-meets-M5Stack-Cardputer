@@ -148,8 +148,12 @@
 #define BOARD_PIN_NRF24_CSN     6
 #define BOARD_PIN_NRF24_CE      4
 
-/* ---- Power Enable — NOT PRESENT ---- */
-#define BOARD_PIN_PWR_EN        UINT16_MAX
+/* ---- Power Enable ---- */
+/* M5Stack Cap CC1101 & NFC (U219): POWER_EN = GPIO3 switches the cap's 3.3V
+ * rail. It MUST be driven HIGH before any SPI probe, otherwise both the
+ * CC1101 and the ST25R3916 answer 0xFF/0x00 and look "absent".
+ * Verified against ADVCapmod (CAP_PIN_POWER_EN=3) and the M5Stack U219 pinmap. */
+#define BOARD_PIN_PWR_EN        3
 
 /* ---- Audio (ES8311 via I2S) ---- */
 #define BOARD_HAS_ES8311        1
