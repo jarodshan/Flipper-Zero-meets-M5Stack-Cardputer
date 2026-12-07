@@ -978,12 +978,16 @@ bool furi_hal_subghz_start_async_tx(FuriHalSubGhzAsyncTxCallback callback, void*
         return false;
     }
 
-    /* Async TX: GDO0 must be Serial Data In (0x0E), otherwise CC1101 never reads
-     * the RMT baseband waveform off GPIO15 and the RF port stays silent.
-     * reset() left IOCFG0 in high-impedance; restore it here. 0x0E == CC1101
-     * Serial Data I/O; swap for the named macro if your cc1101_defs.h provides one. */
+    /* Async TX: GDO0 must be async serial data output/input (IOCFG0 = 0x0D,
+     * CC1101IocfgSerialDataOutput). In TX the pin becomes the modulator data
+     * input driven by RMT; in RX it outputs the demodulated stream.
+     * 0x0E is Carrier Sense, NOT serial data — writing it here overrides the
+     * correct 0x0D from the async preset and silences the TX path on every
+     * band. Same value as subghz_device_cc1101_preset_ook_*_async_regs and
+     * the hardware-verified ADVCapmod OOK profile. */
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
-    cc1101_write_reg(&furi_hal_spi_bus_handle_subghz, CC1101_IOCFG0, 0x0E /* Serial Data In */);
+    cc1101_write_reg(
+        &furi_hal_spi_bus_handle_subghz, CC1101_IOCFG0, CC1101IocfgSerialDataOutput /* 0x0D */);
     furi_hal_spi_release(&furi_hal_spi_bus_handle_subghz);
 
     if(!furi_hal_subghz_tx()) {
