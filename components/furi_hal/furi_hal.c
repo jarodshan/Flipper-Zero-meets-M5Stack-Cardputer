@@ -9,11 +9,15 @@ static const char* TAG = "FuriHal";
 void furi_hal_init_early(void) {
     furi_hal_cortex_init_early();
 
-#ifdef BOARD_PIN_PWR_EN
-    /* Power-enable must be set early — powers CC1101, BQ27220 fuel gauge, WS2812 */
+#if defined(BOARD_PIN_PWR_EN) && BOARD_PIN_PWR_EN != UINT16_MAX
+    /* Power-enable must be set early — powers CC1101, BQ27220 fuel gauge, WS2812.
+     * On Cardputer-ADV this is the U219 cap's 3.3V rail (GPIO3). */
     static const GpioPin pwr_en = {.port = NULL, .pin = BOARD_PIN_PWR_EN};
     furi_hal_gpio_init_simple(&pwr_en, GpioModeOutputPushPull);
     furi_hal_gpio_write(&pwr_en, true);
+    /* The cap's rail needs ~120 ms to settle before the CC1101/ST25R3916 will
+     * answer SPI (ADVCapmod uses the same delay after POWER_EN). */
+    esp_rom_delay_us(120 * 1000);
     ESP_LOGI(TAG, "PWR_EN GPIO%d set HIGH", BOARD_PIN_PWR_EN);
 #endif
 
