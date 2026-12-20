@@ -446,45 +446,60 @@ static FuriHalNfcError pn532_status_to_error(uint8_t status) {
 
 /* ──────────────────────── ST25R3916 (I2C & SPI3) Backend ────────────────── */
 
-#define ST25R_I2C_ADDR          0x50
-#define ST25R_SPI_CS_PIN        6
-#define ST25R_SPI_IRQ_PIN       4
+#define ST25R_REG_IO_CONF2          0x01
+#define ST25R_REG_OP_CTRL           0x02
+#define ST25R_REG_MODE              0x03
+#define ST25R_REG_BIT_RATE          0x04
+#define ST25R_REG_ISO14443A_CONF    0x05
+#define ST25R_REG_RX_CONF1          0x0B
+#define ST25R_REG_RX_CONF2          0x0C
+#define ST25R_REG_NRT1              0x10
+#define ST25R_REG_NRT2              0x11
+#define ST25R_REG_TMR_EMV_CTRL      0x12
+#define ST25R_REG_MASK_MAIN_INT     0x16
+#define ST25R_REG_MASK_TMR_INT      0x17
+#define ST25R_REG_MASK_ERR_INT      0x18
+#define ST25R_REG_MASK_TGT_INT      0x19
+#define ST25R_REG_MAIN_INT          0x1A
+#define ST25R_REG_TMR_INT           0x1B
+#define ST25R_REG_ERR_INT           0x1C
+#define ST25R_REG_TGT_INT           0x1D
+#define ST25R_REG_FIFO_STAT1        0x1E
+#define ST25R_REG_FIFO_STAT2        0x1F
+#define ST25R_REG_NUM_TX1           0x22
+#define ST25R_REG_NUM_TX2           0x23
+#define ST25R_REG_FIELD_THLD_ACT    0x29
+#define ST25R_REG_FIELD_THLD_DEACT  0x2A
+#define ST25R_REG_PT_MOD            0x2E
+#define ST25R_REG_IC_IDENTITY       0x3F
 
-#define ST25R_REG_IO_CONF2      0x01
-#define ST25R_REG_OP_CTRL       0x02
-#define ST25R_REG_MODE          0x03
-#define ST25R_REG_BIT_RATE      0x04
-#define ST25R_REG_MASK_MAIN_INT 0x16
-#define ST25R_REG_MASK_TMR_INT  0x17
-#define ST25R_REG_MASK_ERR_INT  0x18
-#define ST25R_REG_RX_CONF1 0x0B
-#define ST25R_REG_RX_CONF2 0x0C
-#define ST25R_REG_MAIN_INT      0x1A
-#define ST25R_REG_TMR_INT       0x1B
-#define ST25R_REG_ERR_INT       0x1C
-#define ST25R_REG_FIFO_STAT1    0x1E
-#define ST25R_REG_FIFO_STAT2    0x1F
-#define ST25R_REG_NUM_TX1       0x22
-#define ST25R_REG_NUM_TX2       0x23
-#define ST25R_REG_NRT1          0x10
-#define ST25R_REG_NRT2          0x11
-#define ST25R_REG_TMR_EMV_CTRL  0x12
-#define ST25R_REG_IC_IDENTITY   0x3F
+#define ST25R_CMD_SET_DEFAULT       0xC1
+#define ST25R_CMD_CLEAR_FIFO        0xC2
+#define ST25R_CMD_TX_NO_CRC         0xC5
+#define ST25R_CMD_TX_REQA           0xC6
+#define ST25R_CMD_TX_WUPA           0xC7
+#define ST25R_CMD_GOTO_SENSE        0xCD
+#define ST25R_CMD_GOTO_SLEEP        0xCE
 
-#define ST25R_CMD_SET_DEFAULT   0xC1
-#define ST25R_CMD_CLEAR_FIFO    0xC2
-#define ST25R_CMD_TX_NO_CRC     0xC5
-#define ST25R_CMD_TX_REQA       0xC6
-#define ST25R_CMD_TX_WUPA       0xC7
+#define ST25R_INT_OSC               0x80
+#define ST25R_INT_RXS               0x20
+#define ST25R_INT_RXE               0x10
+#define ST25R_INT_TXE               0x08
+#define ST25R_INT_COL               0x04
+#define ST25R_TMR_NRE               0x40
+#define ST25R_ERR_CRC               0x80
+#define ST25R_ERR_PAR               0x40
+#define ST25R_ERR_FRM               0x20
 
-#define ST25R_INT_RXS           0x20
-#define ST25R_INT_RXE           0x10
-#define ST25R_INT_TXE           0x08
-#define ST25R_INT_COL           0x04
-#define ST25R_TMR_NRE           0x40
-#define ST25R_ERR_CRC           0x80
-#define ST25R_ERR_PAR           0x40
-#define ST25R_ERR_FRM           0x20
+/* Target Interrupt bits (0x1D) */
+#define ST25R_TGT_WU_A              0x80
+#define ST25R_TGT_WU_A_X            0x40
+#define ST25R_TGT_OSCF              0x20
+#define ST25R_TGT_SDD_C             0x10
+#define ST25R_TGT_EOF               0x02
+#define ST25R_TGT_EON               0x01
+
+static bool st25r_target_active = false;
 
 static const GpioPin st25r_spi_cs = {.port = NULL, .pin = ST25R_SPI_CS_PIN};
 static FuriHalSpiBusHandle st25r_spi_handle = {
@@ -495,9 +510,10 @@ static FuriHalSpiBusHandle st25r_spi_handle = {
     .cs = &st25r_spi_cs,
     .device = NULL,
     .initialized = false,
-    .frequency_hz = 2 * 1000 * 1000,
+    .frequency_hz = 8 * 1000 * 1000, /* 提速至 8 MHz 满足 Mifare Classic FDT 时序 */
     .mode = 1,
 };
+
 
 static bool st25r_read_reg(uint8_t reg, uint8_t* val) {
     uint8_t cmd = 0x40 | (reg & 0x3F);
@@ -603,6 +619,113 @@ static FuriHalNfcError st25r_field_on(void) {
 static void st25r_field_off(void) {
     st25r_write_reg(ST25R_REG_OP_CTRL, 0x00);
 }
+/* 写入 ST25R3916 Passive Target Memory (命令 0xA0)，用于硬件自动防冲突响应 */
+static bool st25r_write_pt_mem(const uint8_t* data, size_t len) {
+    if(len == 0 || len > 15) return false;
+    uint8_t buf[len + 1];
+    buf[0] = 0xA0; /* Write PT Memory A-config */
+    memcpy(&buf[1], data, len);
+    if(nfc_backend == NfcBackendSt25r3916Spi) {
+        furi_hal_spi_acquire(&st25r_spi_handle);
+        bool ok = furi_hal_spi_bus_tx(&st25r_spi_handle, buf, len + 1, 50);
+        furi_hal_spi_release(&st25r_spi_handle);
+        return ok;
+    }
+    return false;
+}
+
+/* 将 8-bit 数据 + 1-bit 自定义奇偶校验位打包成 9-bit 连续比特流（Crypto1 必需） */
+static size_t st25r_pack_9bit_stream(
+    const uint8_t* data,
+    const uint8_t* parity,
+    size_t tx_bits,
+    uint8_t* out_buf,
+    size_t out_max) {
+    size_t n_bytes = tx_bits / 8;
+    size_t rem_bits = tx_bits % 8;
+    size_t total_out_bits = n_bytes * 9 + rem_bits;
+    size_t total_out_bytes = (total_out_bits + 7) / 8;
+    if(total_out_bytes > out_max) return 0;
+
+    memset(out_buf, 0, total_out_bytes);
+    size_t bit_pos = 0;
+
+    for(size_t i = 0; i < n_bytes; i++) {
+        uint8_t b = data[i];
+        for(int bit = 0; bit < 8; bit++) {
+            if((b >> bit) & 0x01) {
+                out_buf[bit_pos / 8] |= (1U << (bit_pos % 8));
+            }
+            bit_pos++;
+        }
+        /* 写入第 9 位：自定义奇偶校验位 */
+        uint8_t p_bit = parity ? ((parity[i / 8] >> (i % 8)) & 0x01) : 0;
+        if(p_bit) {
+            out_buf[bit_pos / 8] |= (1U << (bit_pos % 8));
+        }
+        bit_pos++;
+    }
+
+    /* 处理不足 8 位的尾数 bit（如 4-bit ACK/NACK） */
+    if(rem_bits > 0) {
+        uint8_t b = data[n_bytes];
+        for(size_t bit = 0; bit < rem_bits; bit++) {
+            if((b >> bit) & 0x01) {
+                out_buf[bit_pos / 8] |= (1U << (bit_pos % 8));
+            }
+            bit_pos++;
+        }
+    }
+    return total_out_bits;
+}
+
+/* 9-bit 透明模式发送（关闭芯片硬件奇偶校验生成） */
+static FuriHalNfcError st25r_tx_custom_parity_internal(
+    const uint8_t* tx_data,
+    const uint8_t* tx_parity,
+    size_t tx_bits,
+    bool is_poller) {
+    uint8_t packed[320];
+    size_t packed_bits = st25r_pack_9bit_stream(tx_data, tx_parity, tx_bits, packed, sizeof(packed));
+    if(packed_bits == 0) return FuriHalNfcErrorBufferOverflow;
+
+    /* 开启 no_tx_par (bit7) 和 no_rx_par (bit6)，绕过硬件奇偶校验拦截 */
+    st25r_write_reg(ST25R_REG_ISO14443A_CONF, 0xC0);
+
+    size_t n_bytes = packed_bits / 8;
+    size_t n_bits = packed_bits % 8;
+    size_t total_bytes = (packed_bits + 7) / 8;
+
+    st25r_cmd(ST25R_CMD_CLEAR_FIFO);
+    st25r_write_reg(ST25R_REG_NUM_TX1, (uint8_t)(n_bytes >> 5));
+    st25r_write_reg(ST25R_REG_NUM_TX2, (uint8_t)(((n_bytes & 0x1F) << 3) | (n_bits & 0x07)));
+
+    if(!st25r_write_fifo(packed, total_bytes)) {
+        st25r_write_reg(ST25R_REG_ISO14443A_CONF, 0x00);
+        return FuriHalNfcErrorCommunication;
+    }
+
+    if(is_poller) {
+        /* Poller 模式下复用收发等待逻辑 */
+        FuriHalNfcError err = st25r_transceive(NULL, 0, true, ST25R_CMD_TX_NO_CRC);
+        st25r_write_reg(ST25R_REG_ISO14443A_CONF, 0x00);
+        return err;
+    } else {
+        /* Listener 模式下直接触发发送并等待 TXE */
+        st25r_cmd(ST25R_CMD_TX_NO_CRC);
+        uint32_t start = furi_get_tick();
+        while((furi_get_tick() - start) < 10) {
+            uint8_t m = 0;
+            st25r_read_reg(ST25R_REG_MAIN_INT, &m);
+            if(m & ST25R_INT_TXE) break;
+            esp_rom_delay_us(50);
+        }
+        /* 恢复接收无奇偶校验过滤状态，准备接收下一帧加密数据 */
+        st25r_write_reg(ST25R_REG_ISO14443A_CONF, 0x40);
+        return FuriHalNfcErrorNone;
+    }
+}
+
 
 static FuriHalNfcError st25r_transceive(
     const uint8_t* tx_data,
@@ -1549,7 +1672,52 @@ static FuriHalNfcEvent pn532_type4_ndef_emulate(void) {
         if(nfc_listener_abort_requested()) {
             return FuriHalNfcEventAbortRequest;
         }
+            if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        uint32_t start = furi_get_tick();
+        while(true) {
+            if(nfc_listener_abort_requested()) return FuriHalNfcEventAbortRequest;
 
+            uint8_t main_int = 0, tgt_int = 0;
+            st25r_read_reg(ST25R_REG_MAIN_INT, &main_int);
+            st25r_read_reg(ST25R_REG_TGT_INT, &tgt_int);
+
+            FuriHalNfcEvent ev = 0;
+            if(tgt_int & ST25R_TGT_EON) ev |= FuriHalNfcEventFieldOn;
+            if(tgt_int & ST25R_TGT_EOF) {
+                st25r_target_active = false;
+                ev |= FuriHalNfcEventFieldOff;
+            }
+            if(tgt_int & (ST25R_TGT_WU_A | ST25R_TGT_WU_A_X | ST25R_TGT_SDD_C)) {
+                st25r_target_active = true;
+                ev |= FuriHalNfcEventListenerActive;
+            }
+            if(main_int & ST25R_INT_RXS) ev |= FuriHalNfcEventRxStart;
+            if(main_int & ST25R_INT_RXE) {
+                uint8_t fs1 = 0, fs2 = 0;
+                st25r_read_reg(ST25R_REG_FIFO_STAT1, &fs1);
+                st25r_read_reg(ST25R_REG_FIFO_STAT2, &fs2);
+                size_t fifo_bytes = fs1 | ((size_t)(fs2 >> 6) << 8);
+                if(fifo_bytes > sizeof(listener_rx_buf)) fifo_bytes = sizeof(listener_rx_buf);
+                if(fifo_bytes > 0) {
+                    st25r_read_fifo(listener_rx_buf, fifo_bytes);
+                    listener_rx_len = fifo_bytes;
+                } else {
+                    listener_rx_len = 0;
+                }
+                ev |= FuriHalNfcEventRxEnd;
+            }
+
+            if(ev != 0) return ev;
+
+            if(timeout_ms != FURI_HAL_NFC_EVENT_WAIT_FOREVER &&
+               (furi_get_tick() - start) >= timeout_ms) {
+                return FuriHalNfcEventTimeout;
+            }
+            esp_rom_delay_us(100);
+        }
+    }
+
+        
         if(!armed) {
             uint8_t r[16];
             size_t rl = sizeof(r);
@@ -2317,11 +2485,30 @@ FuriHalNfcError furi_hal_nfc_poller_rx(uint8_t* rx_data, size_t rx_data_size, si
 FuriHalNfcError furi_hal_nfc_listener_tx(const uint8_t* tx_data, size_t tx_bits) {
     if(!nfc_hal_ready) return FuriHalNfcErrorCommunication;
 
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        size_t n_bytes = tx_bits / 8;
+        size_t n_bits = tx_bits % 8;
+        size_t total_bytes = (tx_bits + 7) / 8;
+
+        st25r_cmd(ST25R_CMD_CLEAR_FIFO);
+        st25r_write_reg(ST25R_REG_NUM_TX1, (uint8_t)(n_bytes >> 5));
+        st25r_write_reg(ST25R_REG_NUM_TX2, (uint8_t)(((n_bytes & 0x1F) << 3) | (n_bits & 0x07)));
+        if(total_bytes > 0 && !st25r_write_fifo(tx_data, total_bytes)) {
+            return FuriHalNfcErrorCommunication;
+        }
+        st25r_cmd(ST25R_CMD_TX_NO_CRC);
+
+        uint32_t start = furi_get_tick();
+        while((furi_get_tick() - start) < 10) {
+            uint8_t m = 0;
+            st25r_read_reg(ST25R_REG_MAIN_INT, &m);
+            if(m & ST25R_INT_TXE) return FuriHalNfcErrorNone;
+            esp_rom_delay_us(50);
+        }
+        return FuriHalNfcErrorCommunicationTimeout;
+    }
+
     size_t tx_bytes = (tx_bits + 7) / 8;
-    /* The iso14443_3a listener appends CRC-A to standard frames, but the PN532
-     * adds its own CRC in type-A target mode (same as InDataExchange on the
-     * poller side). Strip the trailing 2-byte CRC so the reader doesn't see a
-     * double CRC. 4-bit ACK/NAK frames (tx_bytes < 3) carry no CRC. */
     size_t payload_len = tx_bytes;
     if(payload_len >= 3) payload_len -= 2;
 
@@ -2335,7 +2522,6 @@ FuriHalNfcError furi_hal_nfc_listener_tx(const uint8_t* tx_data, size_t tx_bits)
 FuriHalNfcError furi_hal_nfc_listener_rx(uint8_t* rx_data, size_t rx_data_size, size_t* rx_bits) {
     if(!nfc_hal_ready) return FuriHalNfcErrorCommunication;
 
-    /* Return data cached by listener_wait_event (from TgInitAsTarget or TgGetData) */
     if(listener_rx_len > 0) {
         if(listener_rx_len > rx_data_size) {
             *rx_bits = 0;
@@ -2347,7 +2533,11 @@ FuriHalNfcError furi_hal_nfc_listener_rx(uint8_t* rx_data, size_t rx_data_size, 
         return FuriHalNfcErrorNone;
     }
 
-    /* No cached data — try TgGetData directly as fallback */
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        *rx_bits = 0;
+        return FuriHalNfcErrorCommunicationTimeout;
+    }
+
     uint8_t cmd[] = {PN532_CMD_TGGETDATA};
     uint8_t resp[253];
     size_t resp_len = sizeof(resp);
@@ -2367,22 +2557,27 @@ FuriHalNfcError furi_hal_nfc_listener_rx(uint8_t* rx_data, size_t rx_data_size, 
 }
 
 FuriHalNfcError furi_hal_nfc_listener_sleep(void) {
-    /* Re-enter idle state so next listener_wait_event re-runs TgInitAsTarget */
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        st25r_cmd(ST25R_CMD_GOTO_SLEEP);
+        st25r_target_active = false;
+        return FuriHalNfcErrorNone;
+    }
     listener_activated = false;
     listener_rx_len = 0;
     return FuriHalNfcErrorNone;
 }
 
 FuriHalNfcError furi_hal_nfc_listener_idle(void) {
-    /* Re-enter idle state so next listener_wait_event re-runs TgInitAsTarget */
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        st25r_cmd(ST25R_CMD_GOTO_SENSE);
+        st25r_target_active = false;
+        return FuriHalNfcErrorNone;
+    }
     listener_activated = false;
     listener_rx_len = 0;
     return FuriHalNfcErrorNone;
 }
 
-FuriHalNfcError furi_hal_nfc_listener_enable_rx(void) {
-    return FuriHalNfcErrorNone;
-}
 
 /* ──────────────────────────── ISO14443A Poller ────────────────────────────── */
 
@@ -2711,9 +2906,13 @@ FuriHalNfcError furi_hal_nfc_iso14443a_rx_sdd_frame(
 FuriHalNfcError furi_hal_nfc_iso14443a_poller_tx_custom_parity(
     const uint8_t* tx_data,
     size_t tx_bits) {
-    /* PN532 computes parity internally — send as normal TX.
-     * Custom parity is used for Crypto1 (Mifare Classic) where the stream cipher
-     * encrypts parity bits. PN532 handles Mifare auth natively. */
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        /* Flipper 上层传入的 tx_data 已包含按位排列的奇偶校验比特 */
+        st25r_write_reg(ST25R_REG_ISO14443A_CONF, 0xC0);
+        FuriHalNfcError err = st25r_transceive(tx_data, tx_bits, false, 0);
+        st25r_write_reg(ST25R_REG_ISO14443A_CONF, 0x00);
+        return err;
+    }
     return furi_hal_nfc_poller_tx(tx_data, tx_bits);
 }
 
@@ -2726,7 +2925,38 @@ FuriHalNfcError furi_hal_nfc_iso14443a_listener_set_col_res_data(
     uint8_t sak) {
     if(!nfc_hal_ready) return FuriHalNfcErrorCommunication;
 
-    /* Cache for TgInitAsTarget — actual activation happens in listener_wait_event */
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        /* 配置 ST25R3916 为 ISO14443A Passive Target 模式 */
+        st25r_write_reg(ST25R_REG_OP_CTRL, 0x80); /* 开启晶振与稳压器 */
+        furi_delay_ms(2);
+        st25r_write_reg(ST25R_REG_MODE, 0x88);    /* Target 模式 + ISO14443A */
+        st25r_write_reg(ST25R_REG_BIT_RATE, 0x00);
+        /* 降低场强检测阈值（防止读卡器负载调制时误判失场断连） */
+        st25r_write_reg(ST25R_REG_FIELD_THLD_ACT, 0x11);
+        st25r_write_reg(ST25R_REG_FIELD_THLD_DEACT, 0x00);
+        st25r_write_reg(ST25R_REG_PT_MOD, 0x60);  /* 被动负载调制强度 */
+        st25r_write_reg(ST25R_REG_ISO14443A_CONF, 0x00);
+
+        /* 组装 PT Memory (15 字节：UID[10] + ATQA[2] + SAK[1] + 保留[2]) */
+        uint8_t pt_mem[15] = {0};
+        size_t copy_uid = (uid_len > 10) ? 10 : uid_len;
+        memcpy(pt_mem, uid, copy_uid);
+        pt_mem[10] = atqa[0];
+        pt_mem[11] = atqa[1];
+        pt_mem[12] = sak;
+        st25r_write_pt_mem(pt_mem, sizeof(pt_mem));
+
+        /* 使能接收与外部场检测，并进入 SENSE 状态等待读卡器唤醒 */
+        st25r_write_reg(ST25R_REG_OP_CTRL, 0xC8);
+        st25r_cmd(ST25R_CMD_GOTO_SENSE);
+        st25r_target_active = false;
+        listener_rx_len = 0;
+
+        FURI_LOG_I(TAG, "ST25R3916 Listener armed: ATQA=%02X%02X SAK=%02X UID=%dB",
+            atqa[0], atqa[1], sak, uid_len);
+        return FuriHalNfcErrorNone;
+    }
+
     memcpy(listener_uid, uid, uid_len > sizeof(listener_uid) ? sizeof(listener_uid) : uid_len);
     listener_uid_len = uid_len;
     memcpy(listener_atqa, atqa, 2);
@@ -2735,10 +2965,6 @@ FuriHalNfcError furi_hal_nfc_iso14443a_listener_set_col_res_data(
     listener_activated = false;
     listener_rx_len = 0;
 
-    FURI_LOG_I(TAG, "Listener configured: ATQA=%02X%02X SAK=%02X UID=%dB → emu path: %s",
-        atqa[0], atqa[1], sak, uid_len,
-        (emu_ndef_len > 0) ? "Type-4 ISO-DEP NDEF" : "RAW type-A (PN532 can't emulate NTAG)");
-
     return FuriHalNfcErrorNone;
 }
 
@@ -2746,8 +2972,10 @@ FuriHalNfcError furi_hal_nfc_iso14443a_listener_tx_custom_parity(
     const uint8_t* tx_data,
     const uint8_t* tx_parity,
     size_t tx_bits) {
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        return st25r_tx_custom_parity_internal(tx_data, tx_parity, tx_bits, false);
+    }
     UNUSED(tx_parity);
-    /* PN532 computes parity internally */
     return furi_hal_nfc_listener_tx(tx_data, tx_bits);
 }
 
