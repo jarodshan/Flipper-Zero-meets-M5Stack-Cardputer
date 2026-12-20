@@ -2680,17 +2680,6 @@ FuriHalNfcError furi_hal_nfc_listener_idle(void) {
     return FuriHalNfcErrorNone;
 }
 
-FuriHalNfcError furi_hal_nfc_listener_idle(void) {
-    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
-        st25r_cmd(ST25R_CMD_GOTO_SENSE);
-        st25r_target_active = false;
-        return FuriHalNfcErrorNone;
-    }
-    listener_activated = false;
-    listener_rx_len = 0;
-    return FuriHalNfcErrorNone;
-}
-
 FuriHalNfcError furi_hal_nfc_listener_enable_rx(void) {
     return FuriHalNfcErrorNone;
 }
@@ -2766,77 +2755,9 @@ static FuriHalNfcError pn532_iso14443a_poll_target(uint32_t timeout_ms) {
  * We cache the full target info (ATQA, SAK, UID) and return ATQA to the caller.
  * Subsequent SDD and SELECT commands use the cached data.
  */
-FuriHalNfcError furi_hal_nfc_iso14443a_listener_set_col_res_data(
-    uint8_t* uid,
-    uint8_t uid_len,
-    uint8_t* atqa,
-    uint8_t sak) {
+FuriHalNfcError furi_hal_nfc_iso14443a_poller_trx_short_frame(FuriHalNfcaShortFrame f) {
+    UNUSED(f);
     if(!nfc_hal_ready) return FuriHalNfcErrorCommunication;
-    if(!uid || !atqa || uid_len == 0) return FuriHalNfcErrorDataFormat;
-
-    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
-        /* 配置 ST25R3916 为 ISO14443A Passive Target 模式 */
-        st25r_write_reg(ST25R_REG_OP_CTRL, 0x80); /* 开启晶振与稳压器 */
-        furi_delay_ms(2);
-        st25r_write_reg(ST25R_REG_MODE, 0x88);    /* Target 模式 + ISO14443A */
-        st25r_write_reg(ST25R_REG_BIT_RATE, 0x00);
-        /* 降低场强检测阈值（防止读卡器负载调制时误判失场断连） */
-        st25r_write_reg(ST25R_REG_FIELD_THLD_ACT, 0x11);
-        st25r_write_reg(ST25R_REG_FIELD_THLD_DEACT, 0x00);
-        st25r_write_reg(ST25R_REG_PT_MOD, 0x60);  /* 被动负载调制强度 */
-        st25r_write_reg(ST25R_REG_ISO14443A_CONF, 0x00);
-        st25r_custom_parity_active = false;
-
-        /* 组装 PT Memory (15 字节：按 UID 长度正确摆放 ATQA 和 SAK) */
-        uint8_t pt_mem[15] = {0};
-        if(uid_len <= 4) {
-            memcpy(pt_mem, uid, uid_len);
-            pt_mem[4] = atqa[0];
-            pt_mem[5] = atqa[1];
-            pt_mem[6] = sak;
-        } else if(uid_len <= 7) {
-            memcpy(pt_mem, uid, uid_len);
-            pt_mem[7] = atqa[0];
-            pt_mem[8] = atqa[1];
-            pt_mem[9] = 0x04;
-            pt_mem[10] = sak;
-        } else {
-            size_t copy_uid = (uid_len > 10) ? 10 : uid_len;
-            memcpy(pt_mem, uid, copy_uid);
-            pt_mem[10] = atqa[0];
-            pt_mem[11] = atqa[1];
-            pt_mem[12] = 0x04;
-            pt_mem[13] = 0x04;
-            pt_mem[14] = sak;
-        }
-        if(!st25r_write_pt_mem(pt_mem, sizeof(pt_mem))) {
-            FURI_LOG_E(TAG, "ST25R3916 PT memory write failed");
-            return FuriHalNfcErrorCommunication;
-        }
-
-        /* 使能接收与外部场检测，并进入 SENSE 状态等待读卡器唤醒 */
-        st25r_write_reg(ST25R_REG_OP_CTRL, 0xC8);
-        st25r_cmd(ST25R_CMD_GOTO_SENSE);
-        st25r_target_active = false;
-        listener_rx_len = 0;
-        listener_rx_bits = 0;
-
-        FURI_LOG_I(TAG, "ST25R3916 Listener armed: ATQA=%02X%02X SAK=%02X UID=%dB",
-            atqa[0], atqa[1], sak, uid_len);
-        return FuriHalNfcErrorNone;
-    }
-
-    memcpy(listener_uid, uid, uid_len > sizeof(listener_uid) ? sizeof(listener_uid) : uid_len);
-    listener_uid_len = uid_len;
-    memcpy(listener_atqa, atqa, 2);
-    listener_sak = sak;
-    listener_configured = true;
-    listener_activated = false;
-    listener_rx_len = 0;
-    listener_rx_bits = 0;
-
-    return FuriHalNfcErrorNone;
-}
 
     FuriHalNfcError err = pn532_iso14443a_poll_target(1000);
 
@@ -3054,18 +2975,38 @@ FuriHalNfcError furi_hal_nfc_iso14443a_poller_tx_custom_parity(
 /* ──────────────────────────── ISO14443A Listener ──────────────────────────── */
 
 FuriHalNfcError furi_hal_nfc_iso14443a_listener_set_col_res_data(
-    /* 组装 PT Memory (15 字节：必须严格按 ST25R3916 手册根据 UID 长度放置 ATQA 和 SAK) */
+    uint8_t* uid,
+    uint8_t uid_len,
+    uint8_t* atqa,
+    uint8_t sak) {
+    if(!nfc_hal_ready) return FuriHalNfcErrorCommunication;
+    if(!uid || !atqa || uid_len == 0) return FuriHalNfcErrorDataFormat;
+
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        /* 配置 ST25R3916 为 ISO14443A Passive Target 模式 */
+        st25r_write_reg(ST25R_REG_OP_CTRL, 0x80); /* 开启晶振与稳压器 */
+        furi_delay_ms(2);
+        st25r_write_reg(ST25R_REG_MODE, 0x88);    /* Target 模式 + ISO14443A */
+        st25r_write_reg(ST25R_REG_BIT_RATE, 0x00);
+        /* 降低场强检测阈值（防止读卡器负载调制时误判失场断连） */
+        st25r_write_reg(ST25R_REG_FIELD_THLD_ACT, 0x11);
+        st25r_write_reg(ST25R_REG_FIELD_THLD_DEACT, 0x00);
+        st25r_write_reg(ST25R_REG_PT_MOD, 0x60);  /* 被动负载调制强度 */
+        st25r_write_reg(ST25R_REG_ISO14443A_CONF, 0x00);
+        st25r_custom_parity_active = false;
+
+        /* 组装 PT Memory (15 字节：按 UID 长度正确摆放 ATQA 和 SAK) */
         uint8_t pt_mem[15] = {0};
         if(uid_len <= 4) {
             memcpy(pt_mem, uid, uid_len);
             pt_mem[4] = atqa[0];
             pt_mem[5] = atqa[1];
-            pt_mem[6] = sak; /* Mifare Classic 1K 为 0x08 */
+            pt_mem[6] = sak;
         } else if(uid_len <= 7) {
             memcpy(pt_mem, uid, uid_len);
             pt_mem[7] = atqa[0];
             pt_mem[8] = atqa[1];
-            pt_mem[9] = 0x04; /* Cascade bit */
+            pt_mem[9] = 0x04;
             pt_mem[10] = sak;
         } else {
             size_t copy_uid = (uid_len > 10) ? 10 : uid_len;
@@ -3086,6 +3027,7 @@ FuriHalNfcError furi_hal_nfc_iso14443a_listener_set_col_res_data(
         st25r_cmd(ST25R_CMD_GOTO_SENSE);
         st25r_target_active = false;
         listener_rx_len = 0;
+        listener_rx_bits = 0;
 
         FURI_LOG_I(TAG, "ST25R3916 Listener armed: ATQA=%02X%02X SAK=%02X UID=%dB",
             atqa[0], atqa[1], sak, uid_len);
@@ -3099,6 +3041,7 @@ FuriHalNfcError furi_hal_nfc_iso14443a_listener_set_col_res_data(
     listener_configured = true;
     listener_activated = false;
     listener_rx_len = 0;
+    listener_rx_bits = 0;
 
     return FuriHalNfcErrorNone;
 }
