@@ -799,7 +799,53 @@ static bool st25r_write_pt_mem(const uint8_t* data, size_t len) {
 }
 
 static bool st25r_custom_parity_active = false;
+
 /* 将 8-bit 数据 + 1-bit 自定义奇偶校验位打包成 9-bit 连续比特流（Crypto1 必需） */
+static size_t st25r_pack_9bit_stream(
+    const uint8_t* data,
+    const uint8_t* parity,
+    size_t tx_bits,
+    uint8_t* out_buf,
+    size_t out_max) {
+    size_t n_bytes = tx_bits / 8;
+    size_t rem_bits = tx_bits % 8;
+    size_t total_out_bits = n_bytes * 9 + rem_bits;
+    size_t total_out_bytes = (total_out_bits + 7) / 8;
+    if(total_out_bytes > out_max) return 0;
+
+    memset(out_buf, 0, total_out_bytes);
+    size_t bit_pos = 0;
+
+    for(size_t i = 0; i < n_bytes; i++) {
+        uint8_t b = data[i];
+        for(int bit = 0; bit < 8; bit++) {
+            if((b >> bit) & 0x01) {
+                out_buf[bit_pos / 8] |= (1U << (bit_pos % 8));
+            }
+            bit_pos++;
+        }
+        /* 写入第 9 位：自定义奇偶校验位 */
+        uint8_t p_bit = parity ? ((parity[i / 8] >> (i % 8)) & 0x01) : 0;
+        if(p_bit) {
+            out_buf[bit_pos / 8] |= (1U << (bit_pos % 8));
+        }
+        bit_pos++;
+    }
+
+    /* 处理不足 8 位的尾数 bit（如 4-bit ACK/NACK） */
+    if(rem_bits > 0) {
+        uint8_t b = data[n_bytes];
+        for(size_t bit = 0; bit < rem_bits; bit++) {
+            if((b >> bit) & 0x01) {
+                out_buf[bit_pos / 8] |= (1U << (bit_pos % 8));
+            }
+            bit_pos++;
+        }
+    }
+    return total_out_bits;
+}
+
+/* 将 ST25R3916 透明接收到的 9-bit 比特流解包为纯数据字节 */
 static size_t st25r_unpack_9bit_stream(
     const uint8_t* raw_buf,
     size_t raw_bits,
@@ -839,19 +885,6 @@ static size_t st25r_unpack_9bit_stream(
     return full_9bit_bytes * 8 + (rem_bits > 8 ? 8 : rem_bits);
 }
 
-    /* 处理不足 8 位的尾数 bit（如 4-bit ACK/NACK） */
-    if(rem_bits > 0) {
-        uint8_t b = data[n_bytes];
-        for(size_t bit = 0; bit < rem_bits; bit++) {
-            if((b >> bit) & 0x01) {
-                out_buf[bit_pos / 8] |= (1U << (bit_pos % 8));
-            }
-            bit_pos++;
-        }
-    }
-    return total_out_bits;
-}
-
 /* 9-bit 透明模式发送（关闭芯片硬件奇偶校验生成） */
 static FuriHalNfcError st25r_tx_custom_parity_internal(
     const uint8_t* tx_data,
@@ -880,11 +913,41 @@ static FuriHalNfcError st25r_tx_custom_parity_internal(
 
     FuriHalNfcError err;
     if(is_poller) {
+        /* Preserve the preloaded FIFO and run the ordinary TX/RX wait path. */
+        err = st25r_transceive(NULL, packed_bits, false, 0);
         st25r_write_reg(ST25R_REG_ISO14443A_CONF, 0x00);
     } else {
+        uint8_t dummy = 0;
+        st25r_read_reg(ST25R_REG_MAIN_INT, &dummy);
+        st25r_read_reg(ST25R_REG_TMR_INT, &dummy);
+        st25r_read_reg(ST25R_REG_ERR_INT, &dummy);
+
+        size_t n_bytes = packed_bits / 8;
+        size_t n_bits = packed_bits % 8;
+        st25r_write_reg(ST25R_REG_NUM_TX1, (uint8_t)(n_bytes >> 5));
+        st25r_write_reg(
+            ST25R_REG_NUM_TX2, (uint8_t)(((n_bytes & 0x1F) << 3) | (n_bits & 0x07)));
+
+        if(!st25r_cmd(ST25R_CMD_TX_NO_CRC)) {
+            err = FuriHalNfcErrorCommunication;
+        } else {
+            uint32_t start = furi_get_tick();
+            bool tx_done = false;
+            while((furi_get_tick() - start) < 10) {
+                uint8_t main_int = 0;
+                st25r_read_reg(ST25R_REG_MAIN_INT, &main_int);
+                if(main_int & ST25R_INT_TXE) {
+                    tx_done = true;
+                    break;
+                }
+                esp_rom_delay_us(50);
+            }
+            err = tx_done ? FuriHalNfcErrorNone : FuriHalNfcErrorCommunicationTimeout;
+        }
         /* Listener 模式下保持 no_tx_par | no_rx_par (0xC0)，直到卡片进入 Sleep/Idle */
         st25r_custom_parity_active = true;
     }
+
     return err;
 }
 
@@ -2560,8 +2623,9 @@ FuriHalNfcError furi_hal_nfc_listener_rx(uint8_t* rx_data, size_t rx_data_size, 
             return FuriHalNfcErrorBufferOverflow;
         }
         memcpy(rx_data, listener_rx_buf, listener_rx_len);
-        *rx_bits = listener_rx_bits;)
+        *rx_bits = listener_rx_bits;
         listener_rx_len = 0;
+        listener_rx_bits = 0;
         return FuriHalNfcErrorNone;
     }
 
@@ -2590,12 +2654,29 @@ FuriHalNfcError furi_hal_nfc_listener_rx(uint8_t* rx_data, size_t rx_data_size, 
 
 FuriHalNfcError furi_hal_nfc_listener_sleep(void) {
     if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        st25r_write_reg(ST25R_REG_ISO14443A_CONF, 0x00);
+        st25r_custom_parity_active = false;
         st25r_cmd(ST25R_CMD_GOTO_SLEEP);
         st25r_target_active = false;
         return FuriHalNfcErrorNone;
     }
     listener_activated = false;
     listener_rx_len = 0;
+    listener_rx_bits = 0;
+    return FuriHalNfcErrorNone;
+}
+
+FuriHalNfcError furi_hal_nfc_listener_idle(void) {
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        st25r_write_reg(ST25R_REG_ISO14443A_CONF, 0x00);
+        st25r_custom_parity_active = false;
+        st25r_cmd(ST25R_CMD_GOTO_SENSE);
+        st25r_target_active = false;
+        return FuriHalNfcErrorNone;
+    }
+    listener_activated = false;
+    listener_rx_len = 0;
+    listener_rx_bits = 0;
     return FuriHalNfcErrorNone;
 }
 
@@ -2685,60 +2766,77 @@ static FuriHalNfcError pn532_iso14443a_poll_target(uint32_t timeout_ms) {
  * We cache the full target info (ATQA, SAK, UID) and return ATQA to the caller.
  * Subsequent SDD and SELECT commands use the cached data.
  */
-FuriHalNfcError furi_hal_nfc_iso14443a_poller_trx_short_frame(FuriHalNfcaShortFrame frame) {
+FuriHalNfcError furi_hal_nfc_iso14443a_listener_set_col_res_data(
+    uint8_t* uid,
+    uint8_t uid_len,
+    uint8_t* atqa,
+    uint8_t sak) {
     if(!nfc_hal_ready) return FuriHalNfcErrorCommunication;
+    if(!uid || !atqa || uid_len == 0) return FuriHalNfcErrorDataFormat;
 
-    if(nfc_backend == NfcBackendSt25r3916I2c || nfc_backend == NfcBackendSt25r3916Spi) {
-        uint8_t cmd = (frame == FuriHalNfcaShortFrameAllReq) ? ST25R_CMD_TX_WUPA : ST25R_CMD_TX_REQA;
-        return st25r_transceive(NULL, 0, true, cmd);
-    }
-    if(nfc_backend == NfcBackendWs1850sI2c) {
-        uint8_t cmd = (frame == FuriHalNfcaShortFrameAllReq) ? 0x52 : 0x26;
-        return ws1850_transceive(&cmd, 7);
-    }
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        /* 配置 ST25R3916 为 ISO14443A Passive Target 模式 */
+        st25r_write_reg(ST25R_REG_OP_CTRL, 0x80); /* 开启晶振与稳压器 */
+        furi_delay_ms(2);
+        st25r_write_reg(ST25R_REG_MODE, 0x88);    /* Target 模式 + ISO14443A */
+        st25r_write_reg(ST25R_REG_BIT_RATE, 0x00);
+        /* 降低场强检测阈值（防止读卡器负载调制时误判失场断连） */
+        st25r_write_reg(ST25R_REG_FIELD_THLD_ACT, 0x11);
+        st25r_write_reg(ST25R_REG_FIELD_THLD_DEACT, 0x00);
+        st25r_write_reg(ST25R_REG_PT_MOD, 0x60);  /* 被动负载调制强度 */
+        st25r_write_reg(ST25R_REG_ISO14443A_CONF, 0x00);
+        st25r_custom_parity_active = false;
 
-    UNUSED(frame); /* PN532 always does REQA internally */
-
-    /* Time-based cache invalidation: if the cached activation is older than
-     * PN532_CACHE_TTL_US, treat it as stale. The cache is valuable for
-     * back-to-back child poller transitions during a single scan (a few
-     * hundred ms apart), but a re-tap or a re-entered NFC scene more than
-     * 1s later is almost certainly a fresh attempt that needs a real poll. */
-    if(pn532_target_number > 0) {
-        int64_t now = esp_timer_get_time();
-        if(now - pn532_cache_time_us > PN532_CACHE_TTL_US) {
-            FURI_LOG_I(TAG, "REQA cache aged out (%lld us) - invalidating",
-                (long long)(now - pn532_cache_time_us));
-            pn532_target_number = 0;
-            pn532_iso_dep_active = false;
-            pn532_iso_dep_mode = false;
-            pn532_cached_ats_len = 0;
-            pn532_target_uid_len = 0;
+        /* 组装 PT Memory (15 字节：按 UID 长度正确摆放 ATQA 和 SAK) */
+        uint8_t pt_mem[15] = {0};
+        if(uid_len <= 4) {
+            memcpy(pt_mem, uid, uid_len);
+            pt_mem[4] = atqa[0];
+            pt_mem[5] = atqa[1];
+            pt_mem[6] = sak;
+        } else if(uid_len <= 7) {
+            memcpy(pt_mem, uid, uid_len);
+            pt_mem[7] = atqa[0];
+            pt_mem[8] = atqa[1];
+            pt_mem[9] = 0x04;
+            pt_mem[10] = sak;
+        } else {
+            size_t copy_uid = (uid_len > 10) ? 10 : uid_len;
+            memcpy(pt_mem, uid, copy_uid);
+            pt_mem[10] = atqa[0];
+            pt_mem[11] = atqa[1];
+            pt_mem[12] = 0x04;
+            pt_mem[13] = 0x04;
+            pt_mem[14] = sak;
         }
-    }
+        if(!st25r_write_pt_mem(pt_mem, sizeof(pt_mem))) {
+            FURI_LOG_E(TAG, "ST25R3916 PT memory write failed");
+            return FuriHalNfcErrorCommunication;
+        }
 
-    /* If we already have a fresh cached target from a prior activation
-     * (same tech, < 1 s old), synthesize the ATQA response without polling
-     * the chip. PN532 issues REQA in InListPassiveTarget; an ISO14443-4 card
-     * already activated (by a prior child poller's RATS) is in IDLE-in-field
-     * and will not respond to REQA - only WUPA wakes it. Cache hit lets the
-     * upper-stack flow continue using the existing UID/SAK/ATS, then the
-     * SELECT and RATS interceptions further down also hit cache, and the
-     * next I-block exchange (PPSE for EMV) goes to the chip via
-     * InDataExchange. */
-    if(pn532_target_number > 0 && pn532_target_uid_len > 0) {
-        pn532_rx_buf[0] = pn532_target_atqa[0];
-        pn532_rx_buf[1] = pn532_target_atqa[1];
-        pn532_rx_bits = 16;
-        /* Fires once per card activation - inside the dictionary attack
-         * that is once per key attempt, so keep it debug-only. */
-        FURI_LOG_D(TAG, "REQA cache hit (target=%u ATQA=%02X%02X)",
-            pn532_target_number, pn532_target_atqa[0], pn532_target_atqa[1]);
-        if(nfc_event_flags)
-            furi_event_flag_set(nfc_event_flags,
-                FuriHalNfcEventTxEnd | FuriHalNfcEventRxStart | FuriHalNfcEventRxEnd);
+        /* 使能接收与外部场检测，并进入 SENSE 状态等待读卡器唤醒 */
+        st25r_write_reg(ST25R_REG_OP_CTRL, 0xC8);
+        st25r_cmd(ST25R_CMD_GOTO_SENSE);
+        st25r_target_active = false;
+        listener_rx_len = 0;
+        listener_rx_bits = 0;
+
+        FURI_LOG_I(TAG, "ST25R3916 Listener armed: ATQA=%02X%02X SAK=%02X UID=%dB",
+            atqa[0], atqa[1], sak, uid_len);
         return FuriHalNfcErrorNone;
     }
+
+    memcpy(listener_uid, uid, uid_len > sizeof(listener_uid) ? sizeof(listener_uid) : uid_len);
+    listener_uid_len = uid_len;
+    memcpy(listener_atqa, atqa, 2);
+    listener_sak = sak;
+    listener_configured = true;
+    listener_activated = false;
+    listener_rx_len = 0;
+    listener_rx_bits = 0;
+
+    return FuriHalNfcErrorNone;
+}
 
     FuriHalNfcError err = pn532_iso14443a_poll_target(1000);
 
